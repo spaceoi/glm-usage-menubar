@@ -52,22 +52,32 @@ struct AppConfig: Codable {
     var pushoverToken: String?
     var pushoverUser: String?
     var pushoverDevice: String?
+    var autoResetEnabled: Bool?
+    var autoResetExpiringHours: Int?
 }
 
-/// 悬浮窗位置等界面状态（与配置分开存储）
+/// 应用持久化状态：悬浮窗位置、自动用券的最近尝试时刻（与配置分开存储）
 struct PanelState: Codable {
     var panelX: Double?
     var panelY: Double?
+    /// 跨重启保留：重启后配额接口若仍滞后，十分钟时间闸依然有效
+    var lastAutoResetAttemptAt: Date?
 }
 
 enum Config {
-    static let configDir = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".glm-usage-menubar")
+    /// 配置目录默认在 ~/.glm-usage-menubar；环境变量 GLM_CONFIG_DIR 可指向别处（隔离调试/测试用）
+    static let configDir: URL = ProcessInfo.processInfo.environment["GLM_CONFIG_DIR"]
+        .map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
+        ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".glm-usage-menubar")
     static let appConfigURL = configDir.appendingPathComponent("config.json")
     static let panelStateURL = configDir.appendingPathComponent("state.json")
     static let zcodeConfigURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".zcode/cli/config.json")
     static let defaultBaseURL = "https://open.bigmodel.cn"
+    /// 环境变量 GLM_SILENT=1：静默模式，不申请也不发送任何通知（系统通知与 Pushover），
+    /// 用于隔离调试/测试或另起一个不重复提醒的实例
+    static let silent = ProcessInfo.processInfo.environment["GLM_SILENT"] == "1"
 
     /// API Key 解析优先级: 环境变量 GLM_API_KEY > config.json > ~/.zcode/cli/config.json
     static func load() -> AppConfig {
@@ -86,6 +96,8 @@ enum Config {
             cfg.pushoverToken = parsed.pushoverToken ?? cfg.pushoverToken
             cfg.pushoverUser = parsed.pushoverUser ?? cfg.pushoverUser
             cfg.pushoverDevice = parsed.pushoverDevice ?? cfg.pushoverDevice
+            cfg.autoResetEnabled = parsed.autoResetEnabled ?? cfg.autoResetEnabled
+            cfg.autoResetExpiringHours = parsed.autoResetExpiringHours ?? cfg.autoResetExpiringHours
         }
 
         if cfg.apiKey == nil,
@@ -136,7 +148,9 @@ enum Config {
           "resetReminderMinutes": 2,
           "pushoverToken": null,
           "pushoverUser": null,
-          "pushoverDevice": null
+          "pushoverDevice": null,
+          "autoResetEnabled": false,
+          "autoResetExpiringHours": 3
         }
         """
         try? template.write(to: appConfigURL, atomically: true, encoding: .utf8)
@@ -351,49 +365,6 @@ enum CredentialsStore {
 
     static func clear() {
         try? FileManager.default.removeItem(at: url)
-    }
-}
-
-/// /api/v1/coding-plan/reset/status 的 data 段
-struct ResetStatus: Decodable {
-    let fiveHourExpireAts: [Date]
-    let weekExpireAts: [Date]
-    let lastFiveHourUsedAt: Date?
-    let lastWeekUsedAt: Date?
-
-    init(fiveHour: [Date], week: [Date], lastFiveHour: Date?, lastWeek: Date?) {
-        fiveHourExpireAts = fiveHour
-        weekExpireAts = week
-        lastFiveHourUsedAt = lastFiveHour
-        lastWeekUsedAt = lastWeek
-    }
-}
-
-private struct ResetStatusEnvelope: Decodable {
-    struct Voucher: Decodable { let expire_at: Double }
-    struct History: Decodable { let used_at: Double }
-    struct Payload: Decodable {
-        let available_five_hour_resets: [Voucher]?
-        let available_week_resets: [Voucher]?
-        let latest_five_hour_reset_history: History?
-        let latest_week_reset_history: History?
-    }
-    let code: Int
-    let msg: String?
-    let data: Payload?
-
-    var status: ResetStatus? {
-        guard let d = data else { return nil }
-        // expire_at/used_at 为毫秒 epoch（兼容秒），直接用会得到公元 5 万年的日期
-        func toDate(_ v: Double) -> Date {
-            v > 1e12 ? Date(timeIntervalSince1970: v / 1000) : Date(timeIntervalSince1970: v)
-        }
-        return ResetStatus(
-            fiveHour: (d.available_five_hour_resets ?? []).map { toDate($0.expire_at) },
-            week: (d.available_week_resets ?? []).map { toDate($0.expire_at) },
-            lastFiveHour: d.latest_five_hour_reset_history.map { toDate($0.used_at) },
-            lastWeek: d.latest_week_reset_history.map { toDate($0.used_at) }
-        )
     }
 }
 
@@ -675,6 +646,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var alertedWindowKey: Double?
     /// 已提醒过「即将重置」的窗口
     private var remindedWindowKey: Double?
+    /// 已尝试自动用券的窗口：用券后配额接口可能仍返回重置前的旧窗口，靠它防止连扣多张
+    private var autoResetTriedWindowKey: Double?
+    /// 最近一次自动用券尝试的时刻（本机时钟，持久化到 state.json），配合 minimumAttemptInterval 兜底
+    private var autoResetLastAttemptAt: Date?
+    private var autoResetInFlight = false
     private var loginFlowId: String?
     private var loginNonce: String?
     private var loginExpiresAt: Date?
@@ -683,6 +659,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let fiveHourLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let weekLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let lastUsedLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let autoResetLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let useVoucherSubmenu = NSMenu()
     private let useVoucherSubmenuItem = NSMenuItem(title: "使用重置券", action: nil, keyEquivalent: "")
     private let useFiveHourItem = NSMenuItem(title: "⚡ 5 小时重置券", action: #selector(useFiveHourVoucher), keyEquivalent: "")
@@ -702,6 +679,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     override init() {
         super.init()
         credentials = CredentialsStore.load()
+        autoResetLastAttemptAt = panelState.lastAutoResetAttemptAt
         buildMenu()
         render()
         if cfg.panelVisible ?? false {
@@ -737,7 +715,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         loginItem.target = self
         menu.addItem(loginItem)
-        for item in [accountLine, fiveHourLine, weekLine, lastUsedLine] {
+        for item in [accountLine, fiveHourLine, weekLine, lastUsedLine, autoResetLine] {
             item.isEnabled = false
             menu.addItem(item)
         }
@@ -977,12 +955,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         fiveHourLine.isHidden = !hasStatus
         weekLine.isHidden = !hasStatus
         lastUsedLine.isHidden = !hasStatus
+        autoResetLine.isHidden = !hasStatus
         useVoucherSubmenuItem.isHidden = !hasStatus
         logoutResetItem.isHidden = !hasCreds
 
         let fiveHourCount = resetStatus?.fiveHourExpireAts.count ?? 0
         useFiveHourItem.title = fiveHourCount > 0 ? "⚡ 5 小时重置券（剩 \(fiveHourCount) 张）" : "5 小时重置券（无可用）"
         useFiveHourItem.isEnabled = fiveHourCount > 0
+
+        let autoResetHours = cfg.autoResetExpiringHours ?? AutoResetPolicy.defaultExpiringHours
+        if cfg.autoResetEnabled ?? false {
+            autoResetLine.title = "  ♻️ 自动用券: 开（剩余 <\(cfg.alertThresholdPercent ?? 3)% 且有 \(autoResetHours) 小时内到期的券）"
+        } else {
+            autoResetLine.title = "  ♻️ 自动用券: 关（config.json 设 autoResetEnabled: true 开启）"
+        }
 
         if let creds = credentials {
             accountLine.title = "👤 \(creds.userName.isEmpty ? "已登录" : creds.userName)"
@@ -1001,7 +987,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// 剩余低于阈值时弹系统通知 + 发 Pushover；同一重置窗口只触发一次
+    /// 剩余低于阈值：开启自动用券时先尝试用掉即将过期的 5 小时券，没用成才告警。
+    /// 告警与自动用券尝试对同一重置窗口各至多触发一次
     private func checkQuotaAlert(_ resp: QuotaResponse) {
         guard let limit = resp.data?.limits?.first(where: { $0.type == "TOKENS_LIMIT" }),
               let used = limit.percentage,
@@ -1013,23 +1000,160 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             if alertedWindowKey == resetMs { alertedWindowKey = nil }
             return
         }
-        guard alertedWindowKey != resetMs else { return }
+        let alreadyAlerted = alertedWindowKey == resetMs
         alertedWindowKey = resetMs
 
-        let resetDate = Date(timeIntervalSince1970: resetMs / 1000)
+        guard cfg.autoResetEnabled ?? false else {
+            if !alreadyAlerted { sendQuotaAlert(remaining: remaining, resetMs: resetMs, autoResetNote: nil) }
+            return
+        }
+        // 查询进行中则等它出结果再决定告警与否
+        guard !autoResetInFlight else { return }
+        // 各道锁只拦「用券」不拦「告警」：被拦下时若本窗口还没告警过，照常告警并说明原因
+        if let blocked = autoResetBlockedNote(resetMs: resetMs) {
+            if !alreadyAlerted { sendQuotaAlert(remaining: remaining, resetMs: resetMs, autoResetNote: blocked) }
+            return
+        }
+        guard let creds = credentials else { return }
+        autoResetInFlight = true
+        // 以当前时刻的券状态判定，不复用上一轮轮询缓存的 resetStatus（券可能已被用掉或新发放）
+        ResetClient.shared.fetchStatus(creds: creds) { [weak self] result in
+            guard let self else { return }
+            self.autoResetInFlight = false
+            self.handleAutoResetEvaluation(result, remaining: remaining, resetMs: resetMs, alreadyAlerted: alreadyAlerted)
+        }
+    }
+
+    /// 此刻不能自动用券的原因；nil 表示可以评估
+    private func autoResetBlockedNote(resetMs: Double) -> String? {
+        guard credentials != nil else { return "未登录 ZCode 账号" }
+        // 每个窗口只尝试一次；尝试后配额接口可能仍返回重置前的旧窗口，靠 autoResetTriedWindowKey 防止连扣
+        if autoResetTriedWindowKey == resetMs { return "本窗口已尝试过自动用券" }
+        // 与窗口无关的时间闸：窗口标识抖动或接口滞后时，最坏也只是十分钟一张
+        if Date().timeIntervalSince(autoResetLastAttemptAt ?? .distantPast) < AutoResetPolicy.minimumAttemptInterval {
+            return "十分钟内已自动用过券"
+        }
+        return nil
+    }
+
+    private func handleAutoResetEvaluation(_ result: Result<ResetStatus, ResetError>,
+                                           remaining: Int, resetMs: Double, alreadyAlerted: Bool) {
+        switch result {
+        case .failure(let error):
+            handleResetAuthError(error)
+            if !alreadyAlerted {
+                sendQuotaAlert(remaining: remaining, resetMs: resetMs,
+                               autoResetNote: "券状态查询失败（\(error.localizedDescription)）")
+            }
+        case .success(let status):
+            resetStatus = status
+            render()
+            // 券是否即将过期只能按服务端时钟判断；缺失时宁可不用——
+            // 本机时钟偏快会把窗口外（更晚到期）的券误判成即将过期
+            guard let serverNow = status.serverTime else {
+                if !alreadyAlerted {
+                    sendQuotaAlert(remaining: remaining, resetMs: resetMs, autoResetNote: "券接口未返回服务端时间")
+                }
+                return
+            }
+            let decision = AutoResetPolicy.decide(
+                remainingPercent: remaining,
+                thresholdPercent: cfg.alertThresholdPercent ?? 3,
+                expiringHours: cfg.autoResetExpiringHours ?? AutoResetPolicy.defaultExpiringHours,
+                fiveHourExpiries: status.fiveHourExpireAts,
+                lastResetUsedAt: status.lastResetUsedAt,
+                now: serverNow
+            )
+            NSLog("[glm-usage] 自动用券判定（剩余 \(remaining)%）: \(decision)")
+            switch decision {
+            case .use(let expiry):
+                // 先上锁再发请求：无论成败，本窗口不再尝试，且十分钟内不再自动用券
+                autoResetTriedWindowKey = resetMs
+                autoResetLastAttemptAt = Date()
+                panelState.lastAutoResetAttemptAt = autoResetLastAttemptAt
+                Config.savePanelState(panelState)
+                useVoucherAutomatically(expiry: expiry, remaining: remaining, resetMs: resetMs)
+            default:
+                if !alreadyAlerted {
+                    sendQuotaAlert(remaining: remaining, resetMs: resetMs, autoResetNote: autoResetNote(for: decision))
+                }
+            }
+        }
+    }
+
+    private func useVoucherAutomatically(expiry: Date, remaining: Int, resetMs: Double) {
+        guard let creds = credentials else { return }
+        ResetClient.shared.useVoucher(creds: creds, type: "FIVE_HOUR") { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success:
+                NSLog("[glm-usage] 已自动使用重置券（\(self.dateShort(expiry)) 到期），此前窗口剩余 \(remaining)%")
+                // 旧窗口已被重置，不再对它发「即将重置」提醒
+                self.remindedWindowKey = resetMs
+                self.notify(
+                    title: "GLM 已自动使用重置券",
+                    body: "5 小时窗口剩余 \(remaining)%，已自动用掉一张 \(self.dateShort(expiry)) 到期的 5 小时重置券，额度已重置。",
+                    identifier: "glm-auto-reset-\(resetMs)"
+                )
+                self.refresh()
+            case .failure(let error):
+                self.handleResetAuthError(error)
+                self.notify(
+                    title: "GLM 自动用券失败",
+                    body: "5 小时窗口剩余 \(remaining)%，自动使用重置券失败：\(error.localizedDescription)",
+                    identifier: "glm-auto-reset-failed-\(resetMs)"
+                )
+            }
+        }
+    }
+
+    /// 告警里附带「为什么没有自动用券」
+    private func autoResetNote(for decision: AutoResetPolicy.Decision) -> String? {
+        let hours = cfg.autoResetExpiringHours ?? AutoResetPolicy.defaultExpiringHours
+        switch decision {
+        case .recentlyUsed:
+            return "刚用过重置券，额度数据可能尚未更新"
+        case .noVoucher:
+            return "没有可用的 5 小时重置券"
+        case .noneExpiringSoon(let earliest):
+            return "最早的券 \(dateShort(earliest)) 才到期，不在 \(hours) 小时内"
+        case .quotaNotLow, .use:
+            return nil
+        }
+    }
+
+    /// 登录态失效（401）时清除凭据，菜单会提示重新登录
+    private func handleResetAuthError(_ error: ResetError) {
+        guard case .unauthorized = error else { return }
+        CredentialsStore.clear()
+        credentials = nil
+        resetStatus = nil
+        resetSession = .expired
+    }
+
+    private func sendQuotaAlert(remaining: Int, resetMs: Double, autoResetNote: String?) {
+        let threshold = cfg.alertThresholdPercent ?? 3
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
-        let resetStr = formatter.string(from: resetDate)
-        let body = "5 小时窗口剩余 \(remaining)%（低于 \(threshold)%），将于 \(resetStr) 重置"
+        let resetStr = formatter.string(from: Date(timeIntervalSince1970: resetMs / 1000))
+        var body = "5 小时窗口剩余 \(remaining)%（低于 \(threshold)%），将于 \(resetStr) 重置"
+        if let autoResetNote {
+            body += "\n未自动用券：\(autoResetNote)"
+        }
+        notify(title: "GLM 额度即将耗尽", body: body, identifier: "glm-quota-alert-\(resetMs)")
+    }
 
+    /// 系统通知 + Pushover 双通道；静默模式下都不发送
+    private func notify(title: String, body: String, identifier: String) {
+        guard !Config.silent else { return }
         let content = UNMutableNotificationContent()
-        content.title = "GLM 额度即将耗尽"
+        content.title = title
         content.body = body
         content.sound = .default
-        let request = UNNotificationRequest(identifier: "glm-quota-alert-\(resetMs)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
-
-        sendPushover(title: "GLM 额度即将耗尽", body: body)
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        )
+        sendPushover(title: title, body: body)
     }
 
     /// Pushover 未配置时静默跳过
@@ -1078,14 +1202,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         NSLog("[glm-usage] 重置提醒已触发: 窗口将于 \(resetStr) 重置（剩余 \(Int(secs))s）")
         let body = "5 小时窗口还剩不到 \(reminderMins) 分钟，将于 \(resetStr) 重置。需要收尾的任务抓紧，或在菜单里使用重置券。"
 
-        let content = UNMutableNotificationContent()
-        content.title = "GLM 窗口即将重置"
-        content.body = body
-        content.sound = .default
-        let request = UNNotificationRequest(identifier: "glm-reset-reminder-\(resetMs)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(request)
-
-        sendPushover(title: "GLM 窗口即将重置", body: body)
+        notify(title: "GLM 窗口即将重置", body: body, identifier: "glm-reset-reminder-\(resetMs)")
     }
 
     private func fetchResetStatus() {
@@ -1096,13 +1213,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case .success(let status):
                 self.resetStatus = status
             case .failure(let error):
-                if case .unauthorized = error {
-                    CredentialsStore.clear()
-                    self.credentials = nil
-                    self.resetStatus = nil
-                    self.resetSession = .expired
-                }
-                // 其他失败静默保留旧值
+                // 登录失效则清除凭据；其他失败静默保留旧值
+                self.handleResetAuthError(error)
             }
             self.render()
         }
@@ -1187,12 +1299,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             case .failure(let error):
                 notice.messageText = "使用失败"
                 notice.informativeText = error.localizedDescription
-                if case .unauthorized = error {
-                    CredentialsStore.clear()
-                    self.credentials = nil
-                    self.resetStatus = nil
-                    self.resetSession = .expired
-                }
+                self.handleResetAuthError(error)
             }
             notice.runModal()
         }
@@ -1379,10 +1486,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let notificationDelegate = NotificationDelegate()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let center = UNUserNotificationCenter.current()
-        center.delegate = notificationDelegate
-        // 仅请求一次；用户拒绝后本会话不再弹窗，也不影响 Pushover
-        center.requestAuthorization(options: [.alert]) { _, _ in }
+        // 静默模式不触碰通知中心：无 bundle 的裸进程一调用就会崩
+        if !Config.silent {
+            let center = UNUserNotificationCenter.current()
+            center.delegate = notificationDelegate
+            // 仅请求一次；用户拒绝后本会话不再弹窗，也不影响 Pushover
+            center.requestAuthorization(options: [.alert]) { _, _ in }
+        }
         controller = StatusBarController()
     }
 }

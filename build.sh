@@ -10,8 +10,8 @@ EXEC_NAME="glm-usage"
 mkdir -p "$BUILD_DIR"
 echo "==> swiftc 编译中（arm64 + x86_64）…"
 # 分架构编译再 lipo 合并：swiftc 一次只能带一个 -target，双 -arch 无法同时指定最低系统版本
-swiftc -O -target arm64-apple-macos13.0 -o "$BUILD_DIR/.glm-usage-arm64" main.swift
-swiftc -O -target x86_64-apple-macos13.0 -o "$BUILD_DIR/.glm-usage-x86_64" main.swift
+swiftc -O -target arm64-apple-macos13.0 -o "$BUILD_DIR/.glm-usage-arm64" main.swift AutoResetPolicy.swift
+swiftc -O -target x86_64-apple-macos13.0 -o "$BUILD_DIR/.glm-usage-x86_64" main.swift AutoResetPolicy.swift
 lipo -create "$BUILD_DIR/.glm-usage-arm64" "$BUILD_DIR/.glm-usage-x86_64" -output "$BUILD_DIR/$EXEC_NAME"
 rm "$BUILD_DIR/.glm-usage-arm64" "$BUILD_DIR/.glm-usage-x86_64"
 
